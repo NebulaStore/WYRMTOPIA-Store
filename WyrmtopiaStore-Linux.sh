@@ -4,32 +4,11 @@ set -e
 APP_DIR="$HOME/.local/share/wyrmtopia-store"
 mkdir -p "$APP_DIR"
 
-# Remember where this launcher script lives so self-updates can replace it cleanly
-SELF_PATH="$(readlink -f "$0")"
-if [ "$SELF_PATH" != "$APP_DIR/WyrmtopiaStore-Linux.sh" ]; then
-  cp -f "$SELF_PATH" "$APP_DIR/WyrmtopiaStore-Linux.sh"
-  chmod +x "$APP_DIR/WyrmtopiaStore-Linux.sh"
-fi
-
-# Auto-create a Desktop icon on Kali Linux
-DESKTOP_DIR="$HOME/Desktop"
-if [ -d "$DESKTOP_DIR" ]; then
-  cat > "$DESKTOP_DIR/WYRMTOPIA-Store.desktop" << EOF
-[Desktop Entry]
-Name=WYRMTOPIA Store
-Comment=WYRMTOPIA Cross-Platform Game Store (Kali Linux)
-Exec=$APP_DIR/WyrmtopiaStore-Linux.sh
-Icon=applications-games
-Terminal=false
-Type=Application
-Categories=Game;
-EOF
-  chmod +x "$DESKTOP_DIR/WYRMTOPIA-Store.desktop"
-fi
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "Python 3 is required. Installing python3..."
-  sudo apt update && sudo apt install -y python3
+# If run via 'curl ... | bash', save this script locally so the desktop shortcut and auto-updater work
+SCRIPT_TARGET="$APP_DIR/WyrmtopiaStore-Linux.sh"
+if [ -f "$0" ] && [ "$(readlink -f "$0")" != "$SCRIPT_TARGET" ]; then
+  cp -f "$(readlink -f "$0")" "$SCRIPT_TARGET"
+  chmod +x "$SCRIPT_TARGET"
 fi
 
 cat << 'PYEOF' > "$APP_DIR/wyrmtopia_store.py"
@@ -38,7 +17,6 @@ import base64
 import hashlib
 import http.server
 import json
-import mimetypes
 import os
 import re
 import shutil
@@ -46,11 +24,10 @@ import socket
 import socketserver
 import stat
 import subprocess
-import sys
+import tarfile
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -59,6 +36,7 @@ import zipfile
 STORE_VERSION = "1.1.1"
 STORE_PORT = 54321
 
+# Pre-configured backend credentials (no user config needed)
 SUPABASE_URL = "https://oirhhzmhkomcqbffqfny.supabase.co"
 SUPABASE_KEY = "sb_publishable_5bEZnUlGpFbjrSg8wtvmbw_vCMagphO"
 FIREBASE_API_KEY = "AIzaSyDnLZfzHpeDX7gytUlxwbRyUVcpW4ypyps"
@@ -67,6 +45,7 @@ FIREBASE_AUTH_DOMAIN = "game-eeda5.firebaseapp.com"
 APP_DATA_DIR = os.path.expanduser("~/.local/share/wyrmtopia-store")
 GAMES_ROOT = os.path.expanduser("~/WyrmtopiaGames")
 WINE_PREFIX_ROOT = os.path.expanduser("~/.wyrmtopia_wine")
+PORTABLE_WINE_DIR = os.path.join(APP_DATA_DIR, "wine-portable")
 SELF_SCRIPT_PATH = os.path.join(APP_DATA_DIR, "WyrmtopiaStore-Linux.sh")
 SESSION_FILE = os.path.join(APP_DATA_DIR, "session.json")
 
@@ -75,6 +54,7 @@ os.makedirs(GAMES_ROOT, exist_ok=True)
 os.makedirs(WINE_PREFIX_ROOT, exist_ok=True)
 
 HTML_GAME_SERVERS = {}
+WINE_SETUP_LOCK = threading.Lock()
 
 
 def sanitize_id(text):
@@ -178,6 +158,17 @@ def save_installed_version(username, game_id, version):
         json.dump(m, f)
 
 
+def download_url_to_file(url, dest_path):
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "WyrmtopiaLinux/1.1"})
+    with urllib.request.urlopen(req, timeout=600) as resp, open(dest_path, "wb") as out_f:
+        while True:
+            buf = resp.read(1024 * 256)
+            if not buf:
+                break
+            out_f.write(buf)
+
+
 def download_chunks_to_file(chunk_urls, dest_path):
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     with open(dest_path, "wb") as out_f:
@@ -191,6 +182,73 @@ def download_chunks_to_file(chunk_urls, dest_path):
                     if not buf:
                         break
                     out_f.write(buf)
+
+
+def find_portable_wine_bin():
+    if not os.path.isdir(PORTABLE_WINE_DIR):
+        return None
+    for root, _, files in os.walk(PORTABLE_WINE_DIR):
+        if root.endswith("/bin") and "wine" in files:
+            candidate = os.path.join(root, "wine")
+            os.chmod(candidate, 0o755)
+            return candidate
+    return None
+
+
+def ensure_zero_config_wine():
+    """Returns system wine or auto-downloads a portable WoW64 Wine build (no sudo, no apt, no config)."""
+    sys_wine = shutil.which("wine")
+    if sys_wine:
+        return sys_wine
+
+    existing = find_portable_wine_bin()
+    if existing:
+        return existing
+
+    with WINE_SETUP_LOCK:
+        existing = find_portable_wine_bin()
+        if existing:
+            return existing
+
+        api_url = "https://api.github.com/repos/Kron4ek/Wine-Builds/releases/latest"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "WyrmtopiaLinux/1.1"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            rel = json.loads(resp.read().decode("utf-8"))
+
+        assets = rel.get("assets") or []
+        chosen = None
+        # Prefer WoW64 amd64 build (runs both 32-bit and 64-bit Windows .exe with zero i386 system packages)
+        for a in assets:
+            name = (a.get("name") or "").lower()
+            if "amd64-wow64.tar.xz" in name and "staging" not in name:
+                chosen = a.get("browser_download_url")
+                break
+        if not chosen:
+            for a in assets:
+                name = (a.get("name") or "").lower()
+                if "amd64-wow64.tar.xz" in name or "amd64.tar.xz" in name:
+                    chosen = a.get("browser_download_url")
+                    break
+
+        if not chosen:
+            raise RuntimeError("Could not locate a portable Wine build automatically.")
+
+        tmp_archive = tempfile.mktemp(suffix=".tar.xz")
+        try:
+            download_url_to_file(chosen, tmp_archive)
+            if os.path.exists(PORTABLE_WINE_DIR):
+                shutil.rmtree(PORTABLE_WINE_DIR, ignore_errors=True)
+            os.makedirs(PORTABLE_WINE_DIR, exist_ok=True)
+            with tarfile.open(tmp_archive, "r:xz") as tf:
+                tf.extractall(PORTABLE_WINE_DIR)
+        finally:
+            if os.path.exists(tmp_archive):
+                os.remove(tmp_archive)
+
+        wine_bin = find_portable_wine_bin()
+        if not wine_bin:
+            raise RuntimeError("Portable Wine extracted, but wine binary was not found.")
+        return wine_bin
 
 
 def is_elf_binary(filepath):
@@ -221,11 +279,9 @@ def remove_empty_dirs(root_dir):
 
 
 def detect_game_entrypoint(game_dir):
-    """Detects native Linux ELF, C# source, Windows .EXE, or HTML entrypoint."""
     elf_file = None
     exe_file = None
     html_file = None
-    cs_files = []
 
     for root, _, files in os.walk(game_dir):
         for fn in sorted(files):
@@ -233,9 +289,7 @@ def detect_game_entrypoint(game_dir):
                 continue
             full = os.path.join(root, fn)
             low = fn.lower()
-            if low.endswith(".cs"):
-                cs_files.append(full)
-            elif low.endswith(".exe") and is_pe_exe(full) and not exe_file:
+            if low.endswith(".exe") and is_pe_exe(full) and not exe_file:
                 exe_file = full
             elif (low.endswith(".html") or low.endswith(".htm")) and not html_file:
                 html_file = full
@@ -244,13 +298,6 @@ def detect_game_entrypoint(game_dir):
 
     if elf_file:
         return ("elf", elf_file)
-    if cs_files and not exe_file and shutil.which("mcs"):
-        out_mono = os.path.join(game_dir, "game_linux_compiled.exe")
-        try:
-            subprocess.run(["mcs", f"-out:{out_mono}"] + cs_files, check=True)
-            return ("mono", out_mono)
-        except Exception:
-            pass
     if exe_file:
         return ("exe", exe_file)
     if html_file:
@@ -258,11 +305,13 @@ def detect_game_entrypoint(game_dir):
     return (None, None)
 
 
-def create_linux_runner_and_shortcut(game, game_dir):
-    """Generates a native Kali Linux wrapper script (run_linux.sh) and Desktop shortcut."""
+def create_linux_runner_and_shortcut(game, game_dir, wine_bin=None):
     kind, entry = detect_game_entrypoint(game_dir)
     if not kind or not entry:
         return None, None
+
+    if kind == "html":
+        return ("html", entry)
 
     runner_path = os.path.join(game_dir, "run_linux.sh")
     safe_game_id = sanitize_id(game.get("id", game.get("title", "game")))
@@ -275,35 +324,16 @@ def create_linux_runner_and_shortcut(game, game_dir):
 cd "{work_dir}"
 exec "{entry}" "$@"
 '''
-    elif kind == "mono":
-        script = f'''#!/usr/bin/env bash
-cd "{work_dir}"
-if ! command -v mono >/dev/null 2>&1; then
-  x-terminal-emulator -e bash -c "echo 'Installing Mono runtime for Linux...'; sudo apt update && sudo apt install -y mono-complete; mono '{entry}'; read -p 'Press Enter to close...'"
-else
-  exec mono "{entry}" "$@"
-fi
-'''
-    elif kind == "exe":
-        # Auto-compat wrapper for Windows .EXE games on Kali Linux using isolated Wine prefix
+    else:
+        resolved_wine = wine_bin or find_portable_wine_bin() or shutil.which("wine") or "wine"
         script = f'''#!/usr/bin/env bash
 export WINEPREFIX="{wine_prefix}"
 export WINEDEBUG="-all"
+export WINEDLLOVERRIDES="winemenubuilder.exe=d;mshtml=d"
 mkdir -p "$WINEPREFIX"
 cd "{work_dir}"
-
-if ! command -v wine >/dev/null 2>&1; then
-  TERM_BIN="$(command -v qterminal || command -v xfce4-terminal || command -v gnome-terminal || command -v x-terminal-emulator || command -v xterm)"
-  if [ -n "$TERM_BIN" ]; then
-    "$TERM_BIN" -e bash -c "echo '=== WYRMTOPIA Linux Compatibility Engine ==='; echo 'Installing Wine on Kali Linux so Windows .EXE games run automatically...'; sudo dpkg --add-architecture i386 2>/dev/null || true; sudo apt update && sudo apt install -y wine wine64; echo 'Launching game...'; WINEPREFIX='{wine_prefix}' wine '{entry}'; read -p 'Press Enter to close...'"
-    exit 0
-  fi
-fi
-
-exec wine "{entry}" "$@"
+exec "{resolved_wine}" "{entry}" "$@"
 '''
-    else:
-        return ("html", entry)
 
     with open(runner_path, "w", encoding="utf-8") as f:
         f.write(script)
@@ -315,7 +345,7 @@ exec wine "{entry}" "$@"
         with open(shortcut_file, "w", encoding="utf-8") as f:
             f.write(f"""[Desktop Entry]
 Name={game.get('title', 'WYRMTOPIA Game')}
-Comment=Launched via WYRMTOPIA Store ({kind.upper()} -> Linux)
+Comment=Launched via WYRMTOPIA Store
 Exec={runner_path}
 Icon=applications-games
 Terminal=false
@@ -351,7 +381,6 @@ def install_or_delta_update_game(game, username):
             if rel and ".." not in rel.split("/"):
                 expected.add(rel.lower())
 
-        # Remove obsolete files (keep our run_linux.sh wrapper)
         for root, _, files in os.walk(target_dir):
             for fn in files:
                 if fn == "run_linux.sh":
@@ -427,7 +456,9 @@ def install_or_delta_update_game(game, username):
             added += 1
             extracted_any = True
 
-    kind, runner = create_linux_runner_and_shortcut(game, target_dir)
+    kind, _ = detect_game_entrypoint(target_dir)
+    wine_bin = ensure_zero_config_wine() if kind == "exe" else None
+    create_linux_runner_and_shortcut(game, target_dir, wine_bin=wine_bin)
     save_installed_version(username, game["id"], game.get("version", "1.0.0"))
 
     return {
@@ -437,7 +468,6 @@ def install_or_delta_update_game(game, username):
         "replaced": replaced,
         "removed": removed,
         "unchanged": unchanged,
-        "hasWine": bool(shutil.which("wine")),
     }
 
 
@@ -466,11 +496,14 @@ def start_html_game_server(html_path):
 
 
 def open_app_window(url):
-    for browser in ("chromium", "google-chrome", "microsoft-edge", "brave-browser"):
+    for browser in ("chromium", "google-chrome", "microsoft-edge", "brave-browser", "firefox"):
         bin_path = shutil.which(browser)
         if bin_path:
-            subprocess.Popen([bin_path, f"--app={url}", "--window-size=1260,780"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if browser == "firefox":
+                subprocess.Popen([bin_path, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen([bin_path, f"--app={url}", "--window-size=1260,780"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
     webbrowser.open(url)
 
@@ -480,35 +513,35 @@ def launch_game(game):
     if not os.path.isdir(target_dir):
         return {"ok": False, "error": "Game is not installed yet."}
 
-    kind, runner = create_linux_runner_and_shortcut(game, target_dir)
+    kind, _ = detect_game_entrypoint(target_dir)
     if not kind:
         return {"ok": False, "error": "No launchable .EXE, Linux binary, or .HTML file found."}
+
+    wine_bin = ensure_zero_config_wine() if kind == "exe" else None
+    kind, runner = create_linux_runner_and_shortcut(game, target_dir, wine_bin=wine_bin)
 
     if kind == "html":
         url = start_html_game_server(runner)
         open_app_window(url)
-        return {"ok": True, "mode": "html", "message": "Launched HTML game natively."}
+        return {"ok": True, "mode": "html", "message": "Launched HTML game."}
 
     subprocess.Popen(["bash", runner], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    msg = "Launched Windows .EXE automatically via Wine compatibility layer!" if kind == "exe" else f"Launched natively ({kind})."
+    msg = "Launched .EXE automatically with portable Wine (zero config)!" if kind == "exe" else "Launched Linux binary natively."
     return {"ok": True, "mode": kind, "message": msg}
 
 
 def check_linux_store_update():
+    """Zero-config update check: works on existing store_versions table with no SQL changes."""
     try:
-        rows = supabase_req("/rest/v1/store_versions?is_published=eq.true&platform=eq.linux&select=id,version,release_notes,file_url,sha256&limit=1")
+        rows = supabase_req("/rest/v1/store_versions?is_published=eq.true&select=id,version,release_notes,file_url,sha256&order=created_at.desc&limit=10") or []
+        linux_rows = [r for r in rows if (r.get("file_url") or "").lower().endswith(".sh")]
     except Exception:
-        # Fallback if 'platform' column hasn't been added yet: only match .sh/.py updates
-        try:
-            rows = supabase_req("/rest/v1/store_versions?is_published=eq.true&select=id,version,release_notes,file_url,sha256&limit=5")
-            rows = [r for r in (rows or []) if (r.get("file_url") or "").lower().endswith((".sh", ".py"))]
-        except Exception:
-            rows = []
+        linux_rows = []
 
-    if not rows:
+    if not linux_rows:
         return {"updateAvailable": False, "currentVersion": STORE_VERSION}
 
-    pub = rows[0]
+    pub = linux_rows[0]
     local_sha = sha256_file(SELF_SCRIPT_PATH) if os.path.exists(SELF_SCRIPT_PATH) else ""
     if pub.get("sha256") and local_sha.lower() == pub["sha256"].lower():
         return {"updateAvailable": False, "currentVersion": STORE_VERSION}
@@ -543,17 +576,16 @@ UI_HTML = r'''<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>WYRMTOPIA Store — Kali Linux Client</title>
+  <title>WYRMTOPIA Store — Kali Linux</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 </head>
 <body class="bg-[#0b0514] text-purple-50 min-h-screen font-sans">
 
-  <!-- Mandatory Linux Store Update Modal (Runs Before Login) -->
   <div id="storeUpdateModal" class="hidden fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
     <div class="bg-[#160b29] border border-amber-500/60 rounded-2xl max-w-md w-full p-6 shadow-2xl">
-      <h2 class="text-xl font-bold text-amber-300 mb-1">⚠️ Mandatory Store Update Required</h2>
+      <h2 class="text-xl font-bold text-amber-300 mb-1">⚠️ Store Update Required</h2>
       <p id="storeUpdVer" class="font-mono text-xs text-purple-300 mb-3"></p>
       <div id="storeUpdNotes" class="bg-[#0c0517] border border-purple-900 rounded-xl p-3 text-xs text-purple-100 mb-4 max-h-36 overflow-y-auto"></div>
       <button id="storeUpdBtn" onclick="runStoreUpdate()" class="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-bold">
@@ -562,12 +594,11 @@ UI_HTML = r'''<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Auth Screen -->
   <div id="authView" class="min-h-screen flex items-center justify-center p-6">
     <div class="bg-[#160b29] border border-purple-800/80 rounded-3xl p-8 w-full max-w-md shadow-2xl">
       <div class="mb-6">
         <h1 class="text-2xl font-extrabold text-white">WYRMTOPIA Store</h1>
-        <p class="text-xs text-emerald-400 font-mono mt-1">🐉 Kali Linux Edition • v''' + STORE_VERSION + r''' • Auto .EXE Compat Engine</p>
+        <p class="text-xs text-emerald-400 font-mono mt-1">🐉 Kali Linux Zero-Config Edition • v''' + STORE_VERSION + r'''</p>
       </div>
 
       <div class="grid grid-cols-2 gap-2 mb-4">
@@ -593,17 +624,16 @@ UI_HTML = r'''<!DOCTYPE html>
       <div class="text-center text-xs text-purple-400 mb-3">──────── OR ────────</div>
 
       <button onclick="googleSignIn()" class="w-full py-3 rounded-xl bg-[#261244] hover:bg-[#33195c] border border-fuchsia-500/70 font-bold text-sm">
-        🌐 Continue with Google (Firebase Auth)
+        🌐 Continue with Google
       </button>
     </div>
   </div>
 
-  <!-- Main Store View -->
   <div id="storeView" class="hidden min-h-screen flex flex-col">
     <header class="bg-[#120822] border-b border-purple-900/70 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
       <div>
         <h1 class="text-xl font-extrabold text-white">WYRMTOPIA Store <span class="text-xs font-mono text-emerald-400 ml-1">Kali Linux</span></h1>
-        <p id="statusBar" class="text-xs text-emerald-400 mt-0.5">🛡️ WyrmShield Active • Delta Sync &amp; Auto Wine .EXE Runner Ready</p>
+        <p id="statusBar" class="text-xs text-emerald-400 mt-0.5">🛡️ Ready • Zero-Config Delta Sync &amp; Portable .EXE Engine Active</p>
       </div>
       <div class="flex items-center gap-2">
         <span id="userBadge" class="px-3 py-2 rounded-xl bg-[#1c0d34] text-xs font-bold text-purple-100"></span>
@@ -625,7 +655,6 @@ UI_HTML = r'''<!DOCTYPE html>
     <div id="gamesGrid" class="px-6 pb-10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5"></div>
   </div>
 
-  <!-- Settings Modal -->
   <div id="settingsModal" class="hidden fixed inset-0 z-40 bg-black/75 flex items-center justify-center p-4">
     <div class="bg-[#160b29] border border-purple-800 rounded-2xl max-w-md w-full p-6">
       <h2 class="text-lg font-bold mb-4">⚙️ Account Settings &amp; Google Link</h2>
@@ -776,9 +805,9 @@ UI_HTML = r'''<!DOCTYPE html>
             ${hasUpd
               ? `<button onclick="installGame('${g.id}', this)" class="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs">⚡ Delta Update (v${instVer} → v${g.version})</button>`
               : instVer
-                ? `<button onclick="playGame('${g.id}', this)" class="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs">▶ PLAY ON LINUX (v${g.version})</button>
+                ? `<button onclick="playGame('${g.id}', this)" class="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs">▶ PLAY (v${g.version})</button>
                    <button onclick="installGame('${g.id}', this)" class="w-full py-2 rounded-xl bg-[#261244] hover:bg-purple-800 text-purple-200 text-xs">🔧 Verify / Delta Repair</button>`
-                : `<button onclick="installGame('${g.id}', this)" class="w-full py-2.5 rounded-xl bg-purple-700 hover:bg-purple-600 text-white font-bold text-xs">⬇ Install &amp; Auto-Configure for Linux (v${g.version})</button>`
+                : `<button onclick="installGame('${g.id}', this)" class="w-full py-2.5 rounded-xl bg-purple-700 hover:bg-purple-600 text-white font-bold text-xs">⬇ 1-Click Install (v${g.version})</button>`
             }
           </div>
         `;
@@ -788,8 +817,8 @@ UI_HTML = r'''<!DOCTYPE html>
 
     async function installGame(gameId, btn) {
       btn.disabled = true;
-      btn.textContent = "⏳ Delta Syncing & Configuring Linux Runner...";
-      document.getElementById("statusBar").textContent = "⏳ Downloading files & auto-configuring Wine/Linux wrapper...";
+      btn.textContent = "⏳ Installing & Auto-Setting Up Runtime...";
+      document.getElementById("statusBar").textContent = "⏳ Syncing files (first .EXE game auto-downloads portable Wine once)...";
       const r = await api("/api/install", { gameId });
       if (r.ok) {
         document.getElementById("statusBar").textContent =
@@ -803,7 +832,7 @@ UI_HTML = r'''<!DOCTYPE html>
 
     async function playGame(gameId, btn) {
       btn.disabled = true;
-      btn.textContent = "⏳ Checking Version & Launching...";
+      btn.textContent = "⏳ Launching...";
       const r = await api("/api/launch", { gameId });
       if (r.needsUpdate) {
         await loadGames();
@@ -1068,7 +1097,7 @@ def main():
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     server = http.server.ThreadingHTTPServer(("127.0.0.1", STORE_PORT), StoreHandler)
     url = f"http://localhost:{STORE_PORT}/"
-    print(f"WYRMTOPIA Store (Kali Linux) running at {url}")
+    print(f"WYRMTOPIA Store running at {url}")
     threading.Timer(0.5, lambda: open_app_window(url)).start()
     try:
         server.serve_forever()
@@ -1081,4 +1110,21 @@ if __name__ == "__main__":
 PYEOF
 
 chmod +x "$APP_DIR/wyrmtopia_store.py"
+
+# Auto-create Desktop icon so users only ever launch it once from Terminal
+DESKTOP_DIR="$HOME/Desktop"
+if [ -d "$DESKTOP_DIR" ]; then
+  cat > "$DESKTOP_DIR/WYRMTOPIA-Store.desktop" << EOF
+[Desktop Entry]
+Name=WYRMTOPIA Store
+Comment=WYRMTOPIA Cross-Platform Game Store
+Exec=python3 $APP_DIR/wyrmtopia_store.py
+Icon=applications-games
+Terminal=false
+Type=Application
+Categories=Game;
+EOF
+  chmod +x "$DESKTOP_DIR/WYRMTOPIA-Store.desktop"
+fi
+
 exec python3 "$APP_DIR/wyrmtopia_store.py"
